@@ -3,12 +3,8 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include "drive_relays.h"
+#include "throttle_dac.h"
 
-#define ROBOTLIDAR_HW_LEGACY 0
-#define ROBOTLIDAR_HW_MCP4725_HW399 1
-#ifndef ROBOTLIDAR_HW_PROFILE
-#define ROBOTLIDAR_HW_PROFILE ROBOTLIDAR_HW_LEGACY
-#endif
 #ifndef ROBOTLIDAR_ENABLE_RC_ACTUATOR
 #define ROBOTLIDAR_ENABLE_RC_ACTUATOR 1
 #endif
@@ -18,23 +14,17 @@
 
 namespace Pins {
 constexpr uint8_t LEFT_REVERSE=16,RIGHT_REVERSE=17;
-constexpr uint8_t LEFT_THROTTLE_DAC=25,RIGHT_THROTTLE_DAC=26;
-#if ROBOTLIDAR_HW_PROFILE==ROBOTLIDAR_HW_MCP4725_HW399
-constexpr uint8_t ACTUATOR_RPWM=25,ACTUATOR_LPWM=26;
-#else
 constexpr uint8_t ACTUATOR_RPWM=4,ACTUATOR_LPWM=23;
-#endif
 constexpr uint8_t ESTOP_OK=32,RC_CHANNEL_1=27,RC_CHANNEL_2=33,RC_ACTUATOR=14,RC_MODE=13;
 constexpr uint8_t OLED_SDA=21,OLED_SCL=22;
 }
 namespace Fixed {
-constexpr const char* FIRMWARE_VERSION="1.9.8";
+constexpr const char* FIRMWARE_VERSION="1.9.9";
 constexpr uint32_t SERIAL_BAUD=115200,CONTROL_PERIOD_MS=20,TELEMETRY_PERIOD_MS=100,OLED_PERIOD_MS=150,COMMAND_WATCHDOG_MS=450;
-constexpr uint16_t RC_ISR_MIN_US=750,RC_ISR_MAX_US=2250,INTERNAL_DAC_FULL_SCALE_MV=3300,MCP4725_FULL_SCALE_MV=5000;
+constexpr uint16_t RC_ISR_MIN_US=750,RC_ISR_MAX_US=2250;
 constexpr uint16_t THROTTLE_DISARMED_MV=0; constexpr bool HOLD_BRAKE_AT_ZERO=true,REVERSE_SUPPORTED=true;
-constexpr uint8_t MCP4725_LEFT_ADDRESS=0x60,MCP4725_RIGHT_ADDRESS=0x61;
 constexpr uint32_t I2C_CLOCK_HZ=100000; constexpr uint8_t ACTUATOR_PWM=255; constexpr uint32_t ACTUATOR_PWM_HZ=20000; constexpr uint8_t ACTUATOR_PWM_BITS=8,ACTUATOR_RPWM_CHANNEL=6,ACTUATOR_LPWM_CHANNEL=7;
-constexpr uint8_t OLED_ADDRESS_PRIMARY=0x3C,OLED_ADDRESS_SECONDARY=0x3D,OLED_WIDTH=128,OLED_HEIGHT=64; constexpr uint32_t OLED_I2C_HZ=400000;
+constexpr uint8_t OLED_ADDRESS_PRIMARY=0x3C,OLED_ADDRESS_SECONDARY=0x3D,OLED_WIDTH=128,OLED_HEIGHT=64; constexpr uint32_t OLED_I2C_HZ=100000;
 constexpr uint8_t MCP_RELAY_LEFT_PIN=0,MCP_RELAY_RIGHT_PIN=1,MCP_RELAY_BRUSH_PIN=2;
 constexpr bool MCP_RELAY_ACTIVE_HIGH=true;
 }
@@ -84,18 +74,13 @@ float batteryPowerWatts();
 float batteryTemperatureC();
 
 enum class ControlMode:uint8_t{Safe,RcManual,RosAutonomous}; enum class TrackSide:uint8_t{Left,Right};
-struct Track{TrackSide side;uint8_t throttlePin,reversePin;int16_t target=0,actual=0;int8_t appliedSign=1;enum class Phase:uint8_t{Normal,ZeroBeforeReverse,ReverseSettle};Phase phase=Phase::Normal;uint32_t deadlineMs=0;};
+struct Track{TrackSide side;uint8_t reversePin;int16_t target=0,actual=0;int8_t appliedSign=1;enum class Phase:uint8_t{Normal,ZeroBeforeReverse,ReverseSettle};Phase phase=Phase::Normal;uint32_t deadlineMs=0;};
 struct RcCapture{volatile uint32_t riseUs=0,lastPulseUs=0;volatile uint16_t pulseUs=0;};
 struct RcSnapshot{uint16_t channel1Us=0,channel2Us=0,actuatorUs=0,modeUs=0;uint32_t channel1AgeUs=UINT32_MAX,channel2AgeUs=UINT32_MAX,actuatorAgeUs=UINT32_MAX,modeAgeUs=UINT32_MAX;bool valid=false,actuatorValid=false,modeValid=false;};
 
-Track leftTrack{TrackSide::Left,Pins::LEFT_THROTTLE_DAC,Pins::LEFT_REVERSE},rightTrack{TrackSide::Right,Pins::RIGHT_THROTTLE_DAC,Pins::RIGHT_REVERSE};
+Track leftTrack{TrackSide::Left,Pins::LEFT_REVERSE},rightTrack{TrackSide::Right,Pins::RIGHT_REVERSE};
 portMUX_TYPE hallMux=portMUX_INITIALIZER_UNLOCKED,rcMux=portMUX_INITIALIZER_UNLOCKED; volatile int64_t leftTicks=0,rightTicks=0;volatile uint32_t leftWindowPulses=0,rightWindowPulses=0;volatile int8_t leftPulseSign=1,rightPulseSign=1;
 RcCapture rcChannel1,rcChannel2,rcActuator,rcMode; bool armed=false,watchdogTripped=false,lastRcValid=false;
-#if ROBOTLIDAR_HW_PROFILE==ROBOTLIDAR_HW_LEGACY
-bool throttleBackendReady=true;
-#else
-bool throttleBackendReady=false;
-#endif
 ControlMode controlMode=ControlMode::Safe; uint32_t lastDriveFrameMs=0,lastAuxFrameMs=0,lastControlMs=0,lastTelemetryMs=0,lastTelemetryPulseMs=0,lastOledMs=0,lastSequence=0; RcSnapshot lastRcSnapshot;
 int8_t actuatorAppliedDirection=0,actuatorPendingDirection=0,rosActuatorCommand=0;uint32_t actuatorRunStartMs=0,actuatorGuardUntilMs=0;bool actuatorTimeoutLatched=false,actuatorNeutralSeen=false;
 uint16_t leftThrottleMv=0,rightThrottleMv=0;bool leftBrakeActive=true,rightBrakeActive=true;char serialLine[220];size_t serialLineLength=0;
@@ -115,30 +100,13 @@ bool setBrake(const Track& t,bool applied){
   return true;
 }
 void setReverse(Track&t,bool rev){digitalWrite(t.reversePin,outputLevel(rev,espSettingTrackReverseActiveHigh()));t.appliedSign=rev?-1:1;portENTER_CRITICAL(&hallMux);if(t.side==TrackSide::Left)leftPulseSign=t.appliedSign;else rightPulseSign=t.appliedSign;portEXIT_CRITICAL(&hallMux);}
-#if ROBOTLIDAR_HW_PROFILE==ROBOTLIDAR_HW_MCP4725_HW399
-bool i2cPresent(uint8_t a){Wire.beginTransmission(a);return Wire.endTransmission()==0;}uint16_t mcpCode(uint16_t mv){return (uint32_t)min<uint16_t>(mv,Fixed::MCP4725_FULL_SCALE_MV)*4095/Fixed::MCP4725_FULL_SCALE_MV;}bool writeMcp(uint8_t a,uint16_t mv){uint16_t v=mcpCode(mv);Wire.beginTransmission(a);Wire.write((v>>8)&0x0F);Wire.write(v&0xFF);return Wire.endTransmission()==0;}
-#endif
-uint8_t dacCode(uint16_t mv){return (uint32_t)min<uint16_t>(mv,Fixed::INTERNAL_DAC_FULL_SCALE_MV)*255/Fixed::INTERNAL_DAC_FULL_SCALE_MV;}bool writeThrottle(const Track&t,uint16_t mv){bool ok=false;
-#if ROBOTLIDAR_HW_PROFILE==ROBOTLIDAR_HW_MCP4725_HW399
-if(!throttleBackendReady)return false;ok=writeMcp(t.side==TrackSide::Left?Fixed::MCP4725_LEFT_ADDRESS:Fixed::MCP4725_RIGHT_ADDRESS,mv);if(!ok)throttleBackendReady=false;
-#else
-dacWrite(t.throttlePin,dacCode(mv));ok=true;
-#endif
-if(ok){if(t.side==TrackSide::Left)leftThrottleMv=mv;else rightThrottleMv=mv;}return ok;}
-bool initializeThrottleBackend(){
-#if ROBOTLIDAR_HW_PROFILE==ROBOTLIDAR_HW_MCP4725_HW399
-Wire.begin(21,22);Wire.setClock(Fixed::I2C_CLOCK_HZ);bool l=i2cPresent(Fixed::MCP4725_LEFT_ADDRESS),r=i2cPresent(Fixed::MCP4725_RIGHT_ADDRESS);throttleBackendReady=l&&r;if(!l)Serial.println("ERR,MCP4725_LEFT_NOT_FOUND");if(!r)Serial.println("ERR,MCP4725_RIGHT_NOT_FOUND");if(throttleBackendReady){writeMcp(Fixed::MCP4725_LEFT_ADDRESS,0);writeMcp(Fixed::MCP4725_RIGHT_ADDRESS,0);}return throttleBackendReady;
-#else
-throttleBackendReady=true;dacWrite(Pins::LEFT_THROTTLE_DAC,0);dacWrite(Pins::RIGHT_THROTTLE_DAC,0);leftThrottleMv=rightThrottleMv=0;return true;
-#endif
+bool writeThrottle(const Track& t,uint16_t mv){
+  const bool ok=writeThrottleDac(t.side==TrackSide::Left?ThrottleChannel::Left:ThrottleChannel::Right,mv);
+  if(ok){if(t.side==TrackSide::Left)leftThrottleMv=mv;else rightThrottleMv=mv;}
+  return ok;
 }
-const char* hardwareProfileName(){
-#if ROBOTLIDAR_HW_PROFILE==ROBOTLIDAR_HW_MCP4725_HW399
-return "MCP4725_HW399";
-#else
-return "LEGACY_INTERNAL_DAC";
-#endif
-}bool estopOkay(){return digitalRead(Pins::ESTOP_OK)==LOW;}
+const char* hardwareProfileName(){return "MCP4728";}
+bool estopOkay(){return digitalRead(Pins::ESTOP_OK)==LOW;}
 
 void initializeActuator(){
 #if ROBOTLIDAR_ENABLE_RC_ACTUATOR
@@ -160,7 +128,7 @@ int8_t signOf(int16_t v){return v>0?1:(v<0?-1:0);}int16_t clampCommand(long v){r
 void disarmSystem(const char*reason){static char last[32]="";bool was=armed;armed=false;applyTrackSafe(leftTrack);applyTrackSafe(rightTrack);stopActuatorOutput();stopBrushController();const char*r=reason?reason:"requested";bool changed=reason&&strncmp(last,r,sizeof(last));if(was||changed){Serial.print("EVT,DISARM,");Serial.println(r);}if(!reason)last[0]=0;else{strncpy(last,r,sizeof(last)-1);last[sizeof(last)-1]=0;}}
 bool armSystem(const char*src){
   if(!estopOkay()){Serial.println("ERR,ESTOP_OPEN");return false;}
-  if(!throttleBackendReady){Serial.println("ERR,THROTTLE_DAC_NOT_READY");return false;}
+  if(!throttleDacReady()){Serial.println("ERR,THROTTLE_DAC_NOT_READY");return false;}
   if(!driveRelaysReady()){Serial.println("ERR,DRIVE_RELAYS_NOT_READY");return false;}
   if(leftTrack.target||rightTrack.target){Serial.println("ERR,NONZERO_TARGET");return false;}
   if(!setBrake(leftTrack,true)||!setBrake(rightTrack,true)||
@@ -175,7 +143,7 @@ bool armSystem(const char*src){
   Serial.print("EVT,ARMED,");Serial.println(src?src:"UNKNOWN");return true;
 }
 void updateTrack(Track&t,uint32_t now){
-  if(!armed||!driveRelaysReady()){applyTrackSafe(t);return;}
+  if(!armed||!throttleDacReady()||!driveRelaysReady()){applyTrackSafe(t);return;}
   if(!Fixed::REVERSE_SUPPORTED&&t.target<0)t.target=0;
   const int8_t ds=signOf(t.target);
   if(t.phase==Track::Phase::ZeroBeforeReverse){
@@ -214,7 +182,7 @@ void updateTrack(Track&t,uint32_t now){
 bool pulseValid(uint8_t ch,uint16_t p,uint32_t age){return p>=espSettingRcMinUs(ch)&&p<=espSettingRcMaxUs(ch)&&age<=uint32_t(espSettingRcTimeoutMs())*1000UL;}RcSnapshot readRcSnapshot(){RcSnapshot r;uint32_t a1,a2,a3,a5,n=micros();portENTER_CRITICAL(&rcMux);r.channel1Us=rcChannel1.pulseUs;r.channel2Us=rcChannel2.pulseUs;r.actuatorUs=rcActuator.pulseUs;r.modeUs=rcMode.pulseUs;a1=rcChannel1.lastPulseUs;a2=rcChannel2.lastPulseUs;a3=rcActuator.lastPulseUs;a5=rcMode.lastPulseUs;portEXIT_CRITICAL(&rcMux);r.channel1AgeUs=a1?n-a1:UINT32_MAX;r.channel2AgeUs=a2?n-a2:UINT32_MAX;r.actuatorAgeUs=a3?n-a3:UINT32_MAX;r.modeAgeUs=a5?n-a5:UINT32_MAX;r.modeValid=pulseValid(5,r.modeUs,r.modeAgeUs);r.actuatorValid=pulseValid(3,r.actuatorUs,r.actuatorAgeUs);r.valid=pulseValid(1,r.channel1Us,r.channel1AgeUs)&&pulseValid(2,r.channel2Us,r.channel2AgeUs)&&r.modeValid;return r;}
 ControlMode modeFromPulse(uint16_t p){uint16_t mn=espSettingRcMinUs(5),c=espSettingRcCenterUs(5),mx=espSettingRcMaxUs(5);uint16_t low=(mn+c)/2,high=(c+mx)/2;if(p<=low)return ControlMode::RcManual;if(p>=high)return ControlMode::RosAutonomous;return ControlMode::Safe;}const char*modeName(ControlMode m){return m==ControlMode::RcManual?"RC":(m==ControlMode::RosAutonomous?"ROS":"SAFE");}const char*actuatorName(){return actuatorTimeoutLatched?"TMO":(actuatorAppliedDirection>0?"UP":(actuatorAppliedDirection<0?"DN":"STP"));}
 int16_t pulseToCommand(uint8_t ch,uint16_t p){int32_t mn=espSettingRcMinUs(ch),c=espSettingRcCenterUs(ch),mx=espSettingRcMaxUs(ch),db=espSettingRcDeadbandUs();int32_t d=p-c;if(abs(d)<=db)return 0;if(d>0){int32_t den=max<int32_t>(1,mx-c-db);return constrain((d-db)*1000/den,0L,1000L);}int32_t den=max<int32_t>(1,c-mn-db);return constrain((d+db)*1000/den,-1000L,0L);}void calculateRcTracks(const RcSnapshot&r,int16_t&l,int16_t&rr){l=pulseToCommand(1,r.channel1Us);rr=pulseToCommand(2,r.channel2Us);}bool rcTracksNeutral(const RcSnapshot&r){int16_t l,rr;calculateRcTracks(r,l,rr);return l==0&&rr==0;}
-void changeMode(ControlMode m){if(m==controlMode)return;disarmSystem("MODE_CHANGE");stopActuatorOutput();stopBrushController();actuatorPendingDirection=0;actuatorNeutralSeen=false;rosActuatorCommand=0;setBrushRosCommand(0);controlMode=m;Serial.print("EVT,MODE,");Serial.println(modeName(m));}void updateCommandSource(){RcSnapshot r=readRcSnapshot();lastRcSnapshot=r;lastRcValid=r.valid;changeMode(r.modeValid?modeFromPulse(r.modeUs):ControlMode::Safe);if(!estopOkay()){disarmSystem("ESTOP");return;}if(!throttleBackendReady){disarmSystem("THROTTLE_DAC");return;}if(!driveRelaysReady()){disarmSystem("DRIVE_RELAYS");return;}if(controlMode==ControlMode::Safe){disarmSystem(nullptr);return;}if(!r.valid){disarmSystem("RC_SIGNAL_LOST");return;}if(controlMode==ControlMode::RcManual){if(!armed){if(!rcTracksNeutral(r)){disarmSystem("WAIT_NEUTRAL");return;}if(!armSystem("RC"))return;}calculateRcTracks(r,leftTrack.target,rightTrack.target);}}
+void changeMode(ControlMode m){if(m==controlMode)return;disarmSystem("MODE_CHANGE");stopActuatorOutput();stopBrushController();actuatorPendingDirection=0;actuatorNeutralSeen=false;rosActuatorCommand=0;setBrushRosCommand(0);controlMode=m;Serial.print("EVT,MODE,");Serial.println(modeName(m));}void updateCommandSource(){RcSnapshot r=readRcSnapshot();lastRcSnapshot=r;lastRcValid=r.valid;changeMode(r.modeValid?modeFromPulse(r.modeUs):ControlMode::Safe);if(!estopOkay()){disarmSystem("ESTOP");return;}if(!throttleDacReady()){disarmSystem("THROTTLE_DAC");return;}if(!driveRelaysReady()){disarmSystem("DRIVE_RELAYS");return;}if(controlMode==ControlMode::Safe){disarmSystem(nullptr);return;}if(!r.valid){disarmSystem("RC_SIGNAL_LOST");return;}if(controlMode==ControlMode::RcManual){if(!armed){if(!rcTracksNeutral(r)){disarmSystem("WAIT_NEUTRAL");return;}if(!armSystem("RC"))return;}calculateRcTracks(r,leftTrack.target,rightTrack.target);}}
 
 uint8_t xorChecksum(const char*t){uint8_t c=0;while(*t)c^=(uint8_t)*t++;return c;}int hexNibble(char c){if(c>='0'&&c<='9')return c-'0';if(c>='A'&&c<='F')return c-'A'+10;if(c>='a'&&c<='f')return c-'a'+10;return -1;}void sendFrame(const String&b){Serial.print(b);Serial.print('*');uint8_t c=xorChecksum(b.c_str());if(c<16)Serial.print('0');Serial.println(c,HEX);}void sendAck(uint32_t s,const char*r){sendFrame("ACK,"+String(s)+","+r+","+String(leftTrack.target)+","+String(rightTrack.target));}bool verifyAndStripChecksum(char*l){char*star=strrchr(l,'*');if(!star||strlen(star+1)!=2)return false;int h=hexNibble(star[1]),q=hexNibble(star[2]);if(h<0||q<0)return false;uint8_t got=(h<<4)|q;*star=0;return xorChecksum(l)==got;}
 void processFrame(char*l){if(!verifyAndStripChecksum(l)){Serial.println("ERR,CHECKSUM");return;}char*save=nullptr;char*cmd=strtok_r(l,",",&save);char*seq=strtok_r(nullptr,",",&save);if(!cmd||!seq){Serial.println("ERR,FORMAT");return;}uint32_t s=strtoul(seq,nullptr,10);lastSequence=s;if(!strcmp(cmd,"DRV")){char*a=strtok_r(nullptr,",",&save),*b=strtok_r(nullptr,",",&save);if(!a||!b){sendAck(s,"BAD_FORMAT");return;}lastDriveFrameMs=millis();watchdogTripped=false;if(controlMode!=ControlMode::RosAutonomous){sendAck(s,"NOT_ROS_MODE");return;}if(!armed){sendAck(s,"DISARMED");return;}leftTrack.target=clampCommand(strtol(a,nullptr,10));rightTrack.target=clampCommand(strtol(b,nullptr,10));sendAck(s,"OK");return;}if(!strcmp(cmd,"AUX")){char*a=strtok_r(nullptr,",",&save),*b=strtok_r(nullptr,",",&save);if(!a||!b){sendAck(s,"BAD_FORMAT");return;}if(controlMode!=ControlMode::RosAutonomous){sendAck(s,"NOT_ROS_MODE");return;}long av=strtol(a,nullptr,10),bv=strtol(b,nullptr,10);rosActuatorCommand=av>0?1:(av<0?-1:0);if(espSettingActuatorReversed())rosActuatorCommand=-rosActuatorCommand;setBrushRosCommand(constrain(bv,0L,1000L));if((s&0xFFF00000UL)==0xA5000000UL)setAuxMotorRosCommand((int16_t)((s&0x7FFUL)-1000));lastAuxFrameMs=millis();sendAck(s,"OK");return;}if(!strcmp(cmd,"ARM")){char*v=strtok_r(nullptr,",",&save);bool req=v&&atoi(v);if(!req){rosActuatorCommand=0;setBrushRosCommand(0);disarmSystem("REMOTE");sendAck(s,"OK");return;}if(controlMode!=ControlMode::RosAutonomous){sendAck(s,"NOT_ROS_MODE");return;}leftTrack.target=rightTrack.target=0;sendAck(s,armSystem("ROS")?"OK":"REFUSED");return;}if(!strcmp(cmd,"STOP")){rosActuatorCommand=0;setBrushRosCommand(0);lastAuxFrameMs=0;disarmSystem("REMOTE_STOP");sendAck(s,"OK");return;}if(!strcmp(cmd,"IP")){char*ip=strtok_r(nullptr,",",&save);if(!ip){sendAck(s,"BAD_FORMAT");return;}size_t n=strlen(ip);bool ok=n>0&&n<sizeof(raspberryIp);for(size_t i=0;ok&&i<n;i++)ok=(ip[i]=='.'||(ip[i]>='0'&&ip[i]<='9'));if(!ok){sendAck(s,"BAD_IP");return;}strncpy(raspberryIp,ip,sizeof(raspberryIp)-1);raspberryIp[sizeof(raspberryIp)-1]=0;lastRaspberryIpMs=millis();sendAck(s,"IP_OK");return;}if(!strcmp(cmd,"PING")){sendAck(s,(s&0xFF000000UL)==0xC6000000UL?applyEsp32SettingsSequence(s):"PONG");return;}sendAck(s,"UNKNOWN");}
@@ -308,7 +276,7 @@ void showFirmwareSplash(){
 }
 #endif
 
-void setup(){Serial.begin(Fixed::SERIAL_BAUD);delay(200);initializeEsp32SettingsController();pinMode(Pins::LEFT_REVERSE,OUTPUT);pinMode(Pins::RIGHT_REVERSE,OUTPUT);setReverse(leftTrack,false);setReverse(rightTrack,false);pinMode(Pins::ESTOP_OK,INPUT_PULLUP);pinMode(Pins::RC_CHANNEL_1,INPUT_PULLDOWN);pinMode(Pins::RC_CHANNEL_2,INPUT_PULLDOWN);pinMode(Pins::RC_ACTUATOR,INPUT_PULLDOWN);pinMode(Pins::RC_MODE,INPUT_PULLDOWN);initializeActuator();stopActuatorOutput();initializeThrottleBackend();applyTrackSafe(leftTrack);applyTrackSafe(rightTrack);OledWire.begin(Pins::OLED_SDA,Pins::OLED_SCL);OledWire.setClock(Fixed::OLED_I2C_HZ);
+void setup(){Serial.begin(Fixed::SERIAL_BAUD);delay(200);initializeEsp32SettingsController();pinMode(Pins::LEFT_REVERSE,OUTPUT);pinMode(Pins::RIGHT_REVERSE,OUTPUT);setReverse(leftTrack,false);setReverse(rightTrack,false);pinMode(Pins::ESTOP_OK,INPUT_PULLUP);pinMode(Pins::RC_CHANNEL_1,INPUT_PULLDOWN);pinMode(Pins::RC_CHANNEL_2,INPUT_PULLDOWN);pinMode(Pins::RC_ACTUATOR,INPUT_PULLDOWN);pinMode(Pins::RC_MODE,INPUT_PULLDOWN);initializeActuator();stopActuatorOutput();OledWire.begin(Pins::OLED_SDA,Pins::OLED_SCL);OledWire.setClock(Fixed::OLED_I2C_HZ);initializeThrottleDac();applyTrackSafe(leftTrack);applyTrackSafe(rightTrack);
 #if ROBOTLIDAR_ENABLE_OLED
 initializeOled();
 #endif
@@ -322,7 +290,7 @@ initializeBrushController();
 showFirmwareSplash();
 #endif
 initializeUltrasonicController();attachInterrupt(digitalPinToInterrupt(Pins::RC_CHANNEL_1),onRc1,CHANGE);attachInterrupt(digitalPinToInterrupt(Pins::RC_CHANNEL_2),onRc2,CHANGE);attachInterrupt(digitalPinToInterrupt(Pins::RC_ACTUATOR),onRc3,CHANGE);attachInterrupt(digitalPinToInterrupt(Pins::RC_MODE),onRc5,CHANGE);lastControlMs=lastTelemetryMs=lastTelemetryPulseMs=lastOledMs=millis();String boot=String("BOOT,ESP32_WROOM_TRACK_CONTROLLER,")+Fixed::FIRMWARE_VERSION+","+hardwareProfileName()+",40PIN,RUNTIME_CONFIG_V2,RC_SAFE_ROS,ROS_AUX_ACTUATOR_BRUSH,OLED_USONIC_BATTERY";boot+=espSettingHallEnabled()?",HALL_ON":",HALL_OFF";boot+=isMcp23017Ready()?",MCP23017_ON":",MCP23017_OFF";sendFrame(boot);}
-void loop(){readSerialFrames();uint32_t now=millis();updateUltrasonicController();updateBatteryMonitor();if(!estopOkay()&&armed)disarmSystem("ESTOP");if(!throttleBackendReady&&armed)disarmSystem("THROTTLE_DAC");if(!driveRelaysReady()&&armed)disarmSystem("DRIVE_RELAYS");if(now-lastControlMs>=Fixed::CONTROL_PERIOD_MS){lastControlMs=now;updateCommandSource();updateActuator(lastRcSnapshot,now);updateBrushController();updateMcpRelayOutputs();if(!driveRelaysReady()&&armed)disarmSystem("DRIVE_RELAYS");if(controlMode==ControlMode::RosAutonomous&&armed&&now-lastDriveFrameMs>Fixed::COMMAND_WATCHDOG_MS){watchdogTripped=true;disarmSystem("WATCHDOG");}if(controlMode==ControlMode::RosAutonomous&&(lastAuxFrameMs==0||now-lastAuxFrameMs>espSettingRosAuxTimeoutMs())){rosActuatorCommand=0;setBrushRosCommand(0);}updateTrack(leftTrack,now);updateTrack(rightTrack,now);if(!driveRelaysReady()&&armed)disarmSystem("DRIVE_RELAYS");}if(now-lastTelemetryMs>=Fixed::TELEMETRY_PERIOD_MS){lastTelemetryMs=now;sendTelemetry(now);}
+void loop(){readSerialFrames();uint32_t now=millis();updateUltrasonicController();updateBatteryMonitor();if(!estopOkay()&&armed)disarmSystem("ESTOP");if(!throttleDacReady()&&armed)disarmSystem("THROTTLE_DAC");if(!driveRelaysReady()&&armed)disarmSystem("DRIVE_RELAYS");if(now-lastControlMs>=Fixed::CONTROL_PERIOD_MS){lastControlMs=now;updateCommandSource();updateActuator(lastRcSnapshot,now);updateBrushController();updateMcpRelayOutputs();if(!driveRelaysReady()&&armed)disarmSystem("DRIVE_RELAYS");if(controlMode==ControlMode::RosAutonomous&&armed&&now-lastDriveFrameMs>Fixed::COMMAND_WATCHDOG_MS){watchdogTripped=true;disarmSystem("WATCHDOG");}if(controlMode==ControlMode::RosAutonomous&&(lastAuxFrameMs==0||now-lastAuxFrameMs>espSettingRosAuxTimeoutMs())){rosActuatorCommand=0;setBrushRosCommand(0);}updateTrack(leftTrack,now);updateTrack(rightTrack,now);if(!throttleDacReady()&&armed)disarmSystem("THROTTLE_DAC");if(!driveRelaysReady()&&armed)disarmSystem("DRIVE_RELAYS");}if(now-lastTelemetryMs>=Fixed::TELEMETRY_PERIOD_MS){lastTelemetryMs=now;sendTelemetry(now);}
 #if ROBOTLIDAR_ENABLE_OLED
 if(now-lastOledMs>=Fixed::OLED_PERIOD_MS){lastOledMs=now;updateOled();}
 #endif

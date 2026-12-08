@@ -10,7 +10,7 @@
 // Devices on the same bus:
 // SSD1315 OLED: 0x3C / 0x3D (7-bit, datasheet 0x78 / 0x7A)
 // INA228:       0x40
-// MCP4725:      0x60 / 0x61
+// MCP4728:      0x60
 extern TwoWire OledWire;
 extern Adafruit_SSD1306 oled;
 extern bool oledReady;
