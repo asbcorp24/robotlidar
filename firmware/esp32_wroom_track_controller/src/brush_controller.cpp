@@ -2,6 +2,7 @@
 #include <Wire.h>
 #include <Adafruit_SSD1306.h>
 #include "drive_relays.h"
+#include "throttle_dac.h"
 
 enum class ControlMode:uint8_t{Safe,RcManual,RosAutonomous};
 extern ControlMode controlMode;
@@ -25,8 +26,7 @@ constexpr uint8_t REVERSE=12;
 }
 
 namespace BrushConfig {
-constexpr uint8_t MCP4725_ADDRESS=0x60;
-constexpr uint16_t MCP4725_FULL_SCALE_MV=5000;
+constexpr uint16_t FULL_SCALE_MV=5000;
 constexpr uint16_t THROTTLE_SAFE_MV=0;
 constexpr uint16_t RC_ISR_MIN_US=750;
 constexpr uint16_t RC_ISR_MAX_US=2250;
@@ -42,7 +42,7 @@ struct Rc {
 
 static portMUX_TYPE mux=portMUX_INITIALIZER_UNLOCKED;
 static Rc rc;
-static bool initialized=false,mcpReady=false,rcValid=false,brake=true;
+static bool initialized=false,rcValid=false,brake=true;
 static uint16_t rcUs=0,throttleMv=0;
 static int16_t rosCommand=0;
 static int8_t appliedDirection=0;
@@ -63,33 +63,11 @@ static void IRAM_ATTR onRc(){
   portEXIT_CRITICAL_ISR(&mux);
 }
 
-static bool present(){
-  OledWire.beginTransmission(BrushConfig::MCP4725_ADDRESS);
-  return OledWire.endTransmission()==0;
-}
-
-static uint16_t code(uint16_t mv){
-  return (uint32_t)min<uint16_t>(mv,BrushConfig::MCP4725_FULL_SCALE_MV)*4095/
-         BrushConfig::MCP4725_FULL_SCALE_MV;
-}
-
 static bool writeThrottle(uint16_t mv){
-  if(!mcpReady) return false;
-  mv=min<uint16_t>(mv,BrushConfig::MCP4725_FULL_SCALE_MV);
-  uint16_t v=code(mv);
-
-  OledWire.beginTransmission(BrushConfig::MCP4725_ADDRESS);
-  OledWire.write((v>>8)&0x0F);
-  OledWire.write(v&0xFF);
-
-  if(OledWire.endTransmission()!=0){
-    mcpReady=false;
-    throttleMv=0;
-    return false;
-  }
-
-  throttleMv=mv;
-  return true;
+  mv=min<uint16_t>(mv,BrushConfig::FULL_SCALE_MV);
+  const bool ok=writeThrottleDac(ThrottleChannel::Brush,mv);
+  throttleMv=ok?mv:0;
+  return ok;
 }
 
 static bool setBrake(bool applied){
@@ -108,8 +86,7 @@ static void applyDirection(int8_t dir){
 }
 
 void stopBrushController(){
-  if(mcpReady) writeThrottle(BrushConfig::THROTTLE_SAFE_MV);
-  else throttleMv=0;
+  writeThrottle(BrushConfig::THROTTLE_SAFE_MV);
   setBrake(true);
   appliedDirection=0;
   pendingDirection=0;
@@ -179,13 +156,8 @@ void initializeBrushController(){
 
   attachInterrupt(digitalPinToInterrupt(BrushPins::RC_CH4),onRc,CHANGE);
 
-  mcpReady=present();
-  if(mcpReady){
-    writeThrottle(0);
-    Serial.println("EVT,BRUSH,MCP4725_OK,0x60,BIDIRECTIONAL_GPIO12_GPB5_BRAKE");
-  } else {
-    Serial.println("ERR,BRUSH_MCP4725_NOT_FOUND,0x60");
-  }
+  if(writeThrottle(0)) Serial.println("EVT,BRUSH,MCP4728_OK,0x60,CHANNEL_C,BIDIRECTIONAL_GPIO12_GPB5_BRAKE");
+  else Serial.println("ERR,BRUSH_MCP4728_NOT_READY,0x60");
 
   initialized=true;
 }
@@ -204,7 +176,7 @@ void updateBrushController(){
 
   rcValid=readRc(rcUs);
 
-  if(!estopOkay()||!armed||!mcpReady||!driveRelaysReady()||controlMode==ControlMode::Safe){
+  if(!estopOkay()||!armed||!throttleDacReady()||!driveRelaysReady()||controlMode==ControlMode::Safe){
     stopBrushController();
     return;
   }
@@ -262,5 +234,5 @@ bool getBrushRcValid(){return rcValid;}
 int16_t getBrushRosCommand(){return rosCommand;}
 uint16_t getBrushThrottleMv(){return throttleMv;}
 bool getBrushBrakeActive(){return brake;}
-bool getBrushMcpReady(){return mcpReady;}
+bool getBrushMcpReady(){return throttleDacReady();}
 int8_t getBrushDirection(){return appliedDirection;}

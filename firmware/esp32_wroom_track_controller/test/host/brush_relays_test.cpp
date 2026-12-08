@@ -27,7 +27,8 @@ void runUpdate() { testNowMs += 25; updateBrushController(); assert((OledWire.re
 bool releaseCoil() { return (OledWire.regs[0x15] & 0x20) != 0; }
 bool lastDacZero() {
     const auto& bytes=OledWire.dacFrames.back();
-    return bytes.size()==2 && bytes[0]==0 && bytes[1]==0;
+    if(bytes.size()==3) return bytes[0]==0x44 && bytes[1]==0 && bytes[2]==0;
+    return bytes==std::vector<uint8_t>{0x40,0,0,0x42,0,0,0x44,0,0,0x46,0,0};
 }
 
 int main() {
@@ -35,6 +36,7 @@ int main() {
     assert(initializeMcp23017());
     for(uint8_t pin : {8,10,12})assert(mcp23017DigitalWrite(pin,true));
     assert(initializeDriveRelays());
+    assert(initializeThrottleDac());
     initializeBrushController();
     assert(testPinModes[12]==OUTPUT);
     assert(!releaseCoil());assert(lastDacZero());
@@ -72,6 +74,18 @@ int main() {
     stopBrushController();assert(releaseCoil());assert(getBrushBrakeActive());
     testBrakeHigh=true;stopBrushController();assert(!releaseCoil());
     std::cout << "PASS: existing brush brake polarity setting still inverts output\n";
+
+    setBrushRosCommand(1000);runUpdate();assert(releaseCoil());
+    // A fault in a track channel must also stop the running brush.
+    OledWire.failAt=OledWire.transactions+1;
+    assert(!writeThrottleDac(ThrottleChannel::Left,1500));
+    assert(!getBrushMcpReady());
+    runUpdate();assert(lastDacZero());assert(!releaseCoil());
+    assert(getBrushThrottleMv()==0);
+    setBrushRosCommand(1000);runUpdate();assert(!releaseCoil());
+    assert(!getBrushMcpReady());
+    std::cout << "PASS: track DAC fault stops brush and shared fault prevents restart\n";
+    assert(initializeThrottleDac()); // Simulate a fresh firmware startup for next case.
 
     setBrushRosCommand(1000);
     // The DAC write succeeds; the subsequent brake-release write NACKs.
